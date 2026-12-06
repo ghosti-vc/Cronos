@@ -1,6 +1,6 @@
 {
   "id": "cronos",
-  "name": "CronoX",
+  "name": "Cronos",
   "version": "0.1.24",
   "apiVersion": 9,
   "entry": "plugin.js",
