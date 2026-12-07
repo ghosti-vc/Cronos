@@ -155,9 +155,6 @@ const TM_ROWS = [
   ["documental", "tv", "/discover/tv", { with_genres: "99" }],
 ];
 export async function home() {
-  const rows = [];
-  let enough;
-  const cuatro = new Promise((r) => { enough = r; });
   const jobs = ROWS.map(async (row, i) => {
     const tr = TM_ROWS[i];
     let items = [];
@@ -170,20 +167,17 @@ export async function home() {
       kino.log("home: TMDB falló en " + row[0] + " (" + String((e && e.message) || e).slice(0, 50) + "), uso Cinemeta");
     }
     if (!items.length) {
-      try {
-        const data = await getJson(CINEMETA + "/catalog/" + row[1] + "/" + row[2] + ".json");
-        items = (data.metas || []).map(toItem).filter(Boolean).slice(0, 40);
-      } catch (e) {
-        kino.log("home: Cinemeta falló en " + row[0] + " " + String((e && e.message) || e).slice(0, 80));
-      }
+      const data = await getJson(CINEMETA + "/catalog/" + row[1] + "/" + row[2] + ".json");
+      items = (data.metas || []).map(toItem).filter(Boolean).slice(0, 40);
     }
-    if (!items.length) return;
-    rows.push({ id: row[0], title: t(row[4], row[5]), genre: row[3], items: items });
-    // Con 4 filas ya se puede pintar el inicio.
-    if (rows.length >= 4) enough();
+    if (!items.length) return null;
+    return { id: row[0], title: t(row[4], row[5]), genre: row[3], items: items };
   });
-  // Se entrega con 4 filas o a los 4.5 s, lo que llegue antes.
-  await Promise.race([Promise.all(jobs.map((j) => j.catch(() => {}))), cuatro, sleepUpTo(4500)]);
+  const out = await Promise.all(jobs.map((j, i) => j.catch((e) => {
+    kino.log("home: falló " + ROWS[i][0] + " " + String((e && e.message) || e).slice(0, 80));
+    return null;
+  })));
+  const rows = out.filter(Boolean);
   kino.log("home: " + rows.length + " filas");
   if (!rows.length) throw kino.error("unavailable", "sin catálogo", { userMessage: t("No pude cargar el catálogo ahora.", "Could not load the catalog now.") });
   return rows;
@@ -237,23 +231,9 @@ export async function search(query) {
   return out;
 }
 
-const epCache = new Map();
-const EP_MS = 10 * 60 * 1000;
-
 export async function episodes(ref) {
   await null;
-  const raw0 = String(ref || "");
-  const hit = epCache.get(raw0);
-  if (hit && Date.now() - hit.t < EP_MS) { kino.log("episodios: en caché"); return hit.value; }
-
-  // Película: la referencia no lleva temporada, se entrega al instante sin pedir nada.
-  if (raw0.indexOf(":") < 0) {
-    const value = { episodes: [{ id: raw0 + "-1-1", ref: raw0, title: t("Película", "Movie"), season: 1, number: 1 }] };
-    epCache.set(raw0, { t: Date.now(), value });
-    return value;
-  }
-
-  ref = await tmToImdb(raw0);
+  ref = await tmToImdb(ref);
   const id = String(ref || "").split(":")[0];
   if (!/^tt\d+$/.test(id)) throw kino.error("not_found", "ref " + ref);
   const data = await getJson(CINEMETA + "/meta/series/" + id + ".json");
@@ -281,12 +261,10 @@ export async function episodes(ref) {
   }
   if (!eps.length) throw kino.error("not_found", "sin episodios", { userMessage: "Esta serie no tiene episodios cargados." });
   eps.sort((a, b) => a.season - b.season || a.number - b.number);
-  const value = {
+  return {
     episodes: eps,
     seasons: Object.keys(seasons).map((s) => ({ season: Number(s), name: seasons[s] })),
   };
-  epCache.set(raw0, { t: Date.now(), value });
-  return value;
 }
 
 // Cabeceras que el addon pide para abrir el enlace (convención de Stremio: behaviorHints.proxyHeaders.request).
@@ -347,10 +325,6 @@ const BAD = {};
 const CACHE = {};
 const badNow = (u) => { const t = BAD[hostOf(u)]; return t && Date.now() - t < 600000; };
 
-const LANZAR = 12;
-const resCache = new Map();
-const CACHE_MS = 10 * 60 * 1000;
-
 async function primary(ref, t0) {
   await null;
   const parts = String(ref || "").split(":");
@@ -391,14 +365,13 @@ async function primary(ref, t0) {
   if (!list.length) {
     throw kino.error("not_found", "sin enlaces", { userMessage: "Este título no tiene enlaces disponibles ahora." });
   }
-  const cands = list.slice(0, LANZAR).map((s) => ({
+  const cands = list.slice(0, 4).map((s) => ({
     url: s.url,
     mime: /\.mp4(\?|$)/i.test(s.url) ? "video/mp4" : "application/vnd.apple.mpegurl",
     label: labelOf(s),
     headers: headersOf(s),
     hints: Object.keys((s && s.behaviorHints) || {}).join(","),
   }));
-  cands.sort((a, b) => rank(a.url) - rank(b.url));
   // Se prueban a la vez: así se descartan los que dan 403 antes de entregarlos al reproductor.
   const ms = Math.max(2500, Math.min(6000, 19000 - (Date.now() - t0)));
   const res = await Promise.all(cands.map((c) => check(c, ms)));
@@ -994,17 +967,7 @@ async function acCandidates(spec) {
   return cands;
 }
 
-const HOST_RANK = [
-  /voe\.|voev\.|voe-sx/i,
-  /vimeos|unlimplay/i,
-  /fastream|ok\.ru/i,
-  /goodstream/i,
-  /mp4upload|uqload|supervideo/i,
-  /streamwish|hgcloud|vidhide|dhcplay|hlswish|iplayerhls/i,
-  /streamtape|lulu|vidoza|vidmoly/i,
-  /paulinito|keki|tnmr|savefiles/i,
-  /dood|mxdrop|mixdrop|filemoon|byse|netu|waaw|hqq|mega/i,
-];
+const HOST_RANK = [/goodstream/i, /vimeos|unlimplay/i, /fastream|ok\.ru/i, /mp4upload/i, /streamwish|hgcloud|vidhide|dhcplay|hlswish|iplayerhls/i, /lulu/i, /voe|uqload|streamtape|streamlare|vidoza|supervideo|vidmoly/i, /paulinito|keki|tnmr/i, /filemoon|byse|mixdrop|mdy|netu|waaw|mega/i];
 const rank = (u) => { const h = hostOf(u); const i = HOST_RANK.findIndex((r) => r.test(h)); return i < 0 ? 5 : i; };
 
 async function sleepUpTo(ms) {
@@ -1031,7 +994,7 @@ const asDirect = (c) => ({ url: c.url, mime: /\.m3u8/i.test(c.url) ? "applicatio
 async function verifyMedia(m) {
   if (!/mpegurl/i.test(String(m && m.mime))) return true;
   try {
-    const r = await withTimeout(kino.fetch(m.url, { headers: m.headers || {} }), 4000);
+    const r = await withTimeout(kino.fetch(m.url, { headers: m.headers || {} }), 4500);
     if (!r.ok) return false;
     const t = await r.text();
     return /#EXTM3U/.test(String(t).slice(0, 400));
@@ -1267,7 +1230,7 @@ async function findPick(info, search, kind, tag) {
   }
   return null;
 }
-// Prueba los servidores de un respaldo: todos a la vez, en orden de rapidez; gana el primero que abre.
+// Prueba los servidores de un respaldo: primero el mejor idioma, luego el resto; devuelve el primero que abre.
 async function playCands(cands, deadline, tag) {
   const left = () => deadline - Date.now();
   const bad = /dood|pinup|agl00\d\.com|playmogo|mixdrop|susanexpect|nupload|netu|waaw|hqq/i;
@@ -1285,10 +1248,14 @@ async function playCands(cands, deadline, tag) {
     if (v) { v.label = c.label; kino.log("respaldo " + tag + ": ganó " + hostOf(c.url) + " " + (c.label || "")); }
     return v;
   };
-  const lote = cands.slice(0, LANZAR);
-  if (!lote.length || left() < 2500) return null;
-  const r = await withTimeout(firstSuccess(lote.map((c) => media(c).catch(() => null))), Math.max(1500, left() - 500)).catch(() => null);
-  return r && r.v ? r.v : null;
+  const minLang = cands.length ? Math.min.apply(null, cands.map((c) => c.lang || 0)) : 0;
+  const groups = [cands.filter((c) => (c.lang || 0) === minLang).slice(0, 4), cands.filter((c) => (c.lang || 0) !== minLang).slice(0, 3)];
+  for (const g of groups) {
+    if (!g.length || left() < 2500) continue;
+    const r = await withTimeout(firstSuccess(g.map((c) => media(c).catch(() => null))), Math.max(1500, left() - 500)).catch(() => null);
+    if (r && r.v) return r.v;
+  }
+  return null;
 }
 async function acResolve(id, season, ep, deadline) {
   const type = season ? "series" : "movie";
@@ -1332,11 +1299,8 @@ async function pgResolve(id, season, ep, deadline) {
 
 export async function resolve(ref) {
   await null;
-  const raw0 = String(ref || "");
-  const hit = resCache.get(raw0);
-  if (hit && Date.now() - hit.t < CACHE_MS) { kino.log("resolve: en caché"); return hit.v; }
   const t0 = Date.now();
-  ref = await tmToImdb(raw0);
+  ref = await tmToImdb(ref);
   const parts = String(ref || "").split(":");
   const id = parts[0];
   if (!/^tt\d+$/.test(id)) throw kino.error("not_found", "ref " + ref);
@@ -1366,13 +1330,11 @@ export async function resolve(ref) {
     })().catch(() => {});
   }
   try {
-    const v = await main;
-    resCache.set(raw0, { t: Date.now(), v });
-    return v;
+    return await main;
   } catch (e) {
     kino.log("addon principal sin video (" + String((e && e.message) || e).slice(0, 50) + "): uso los respaldos");
     const v = await startAc();
-    if (v) { resCache.set(raw0, { t: Date.now(), v }); return v; }
+    if (v) return v;
     throw e;
   }
 }
