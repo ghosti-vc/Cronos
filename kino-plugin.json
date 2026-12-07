@@ -1,6 +1,7 @@
 {
   "id": "cronos",
   "name": "Cronos",
+  "color": "#B266FF",
   "version": "1.2.1",
   "apiVersion": 9,
   "entry": "plugin.js",
