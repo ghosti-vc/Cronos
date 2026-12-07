@@ -231,6 +231,23 @@ export async function search(query) {
   return out;
 }
 
+// ===== Orden de capítulos por serie (para saber cuál sigue) =====
+// se llena en episodes() con la lista ya ordenada por temporada y número.
+const ORDEN = {};
+const serieKey = (ref) => String(ref || "").split(":")[0];
+
+function marcarSiguiente(eps, id) {
+  const list = eps.map((e) => e.ref).filter(Boolean);
+  if (list.length) ORDEN[id] = list;
+}
+
+function siguienteDe(ref) {
+  const list = ORDEN[serieKey(ref)];
+  if (!list || !list.length) return "";
+  const i = list.indexOf(String(ref));
+  return i >= 0 && i < list.length - 1 ? list[i + 1] : "";
+}
+
 export async function episodes(ref) {
   await null;
   ref = await tmToImdb(ref);
@@ -261,6 +278,7 @@ export async function episodes(ref) {
   }
   if (!eps.length) throw kino.error("not_found", "sin episodios", { userMessage: "Esta serie no tiene episodios cargados." });
   eps.sort((a, b) => a.season - b.season || a.number - b.number);
+  marcarSiguiente(eps, id);
   return {
     episodes: eps,
     seasons: Object.keys(seasons).map((s) => ({ season: Number(s), name: seasons[s] })),
@@ -325,7 +343,20 @@ const BAD = {};
 const CACHE = {};
 const badNow = (u) => { const t = BAD[hostOf(u)]; return t && Date.now() - t < 600000; };
 
-async function primary(ref, t0) {
+// ===== Memoria de la fuente que ya funcionó en cada serie =====
+// Si la precarga se pierde, el capítulo siguiente se resuelve por el mismo camino conocido.
+const FUENTE_OK = {};
+const MEM_MS = 6 * 60 * 60 * 1000;
+function memoriaDe(serie) {
+  const m = FUENTE_OK[serie];
+  return m && Date.now() - m.t < MEM_MS ? m.host : "";
+}
+function recordar(serie, url) {
+  const h = hostOf(url);
+  if (serie && h) FUENTE_OK[serie] = { host: h, t: Date.now() };
+}
+
+async function primary(ref, t0, serie) {
   await null;
   const parts = String(ref || "").split(":");
   const id = parts[0];
@@ -372,6 +403,9 @@ async function primary(ref, t0) {
     headers: headersOf(s),
     hints: Object.keys((s && s.behaviorHints) || {}).join(","),
   }));
+  // La fuente que ya sirvió en esta serie va primera.
+  const mem = memoriaDe(serie);
+  if (mem) cands.sort((a, b) => (hostOf(b.url) === mem ? 1 : 0) - (hostOf(a.url) === mem ? 1 : 0));
   // Se prueban a la vez: así se descartan los que dan 403 antes de entregarlos al reproductor.
   const ms = Math.max(2500, Math.min(6000, 19000 - (Date.now() - t0)));
   const res = await Promise.all(cands.map((c) => check(c, ms)));
@@ -381,6 +415,7 @@ async function primary(ref, t0) {
   if (!good.length) {
     throw kino.error("unavailable", "ningún enlace abre (" + res.map((r) => r.why).join(" | ").slice(0, 120) + ")", { userMessage: "Los enlaces de este título rechazan la conexión. Prueba otro título." });
   }
+  recordar(serie, good[0].url);
   const mk = (c) => {
     const o = { url: c.url, mime: c.mime, label: c.label };
     if (c.sendHeaders && Object.keys(c.sendHeaders).length) o.headers = c.sendHeaders;
@@ -1231,13 +1266,15 @@ async function findPick(info, search, kind, tag) {
   return null;
 }
 // Prueba los servidores de un respaldo: primero el mejor idioma, luego el resto; devuelve el primero que abre.
-async function playCands(cands, deadline, tag) {
+async function playCands(cands, deadline, tag, serie) {
   const left = () => deadline - Date.now();
   const bad = /dood|pinup|agl00\d\.com|playmogo|mixdrop|susanexpect|nupload|netu|waaw|hqq/i;
   cands = cands.filter((c) => !c.cap);
   const usable = cands.filter((c) => !bad.test(hostOf(c.url)));
   if (usable.length) cands = usable;
-  cands.sort((a, b) => ((a.lang || 0) * 10 + rank(a.url)) - ((b.lang || 0) * 10 + rank(b.url)));
+  const mem = memoriaDe(serie);
+  const bonus = (u) => (mem && hostOf(u) === mem ? -100 : 0);
+  cands.sort((a, b) => (bonus(a.url) + (a.lang || 0) * 10 + rank(a.url)) - (bonus(b.url) + (b.lang || 0) * 10 + rank(b.url)));
   const media = async (c) => {
     let v = null;
     if (isDirect(c)) v = await directWorks(c);
@@ -1245,7 +1282,7 @@ async function playCands(cands, deadline, tag) {
       v = await embedFromHtml(c.url, 0, c.referer || REF);
       if (v && !(await verifyMedia(v))) v = null;
     }
-    if (v) { v.label = c.label; kino.log("respaldo " + tag + ": ganó " + hostOf(c.url) + " " + (c.label || "")); }
+    if (v) { v.label = c.label; recordar(serie, c.url); kino.log("respaldo " + tag + ": ganó " + hostOf(c.url) + " " + (c.label || "")); }
     return v;
   };
   const minLang = cands.length ? Math.min.apply(null, cands.map((c) => c.lang || 0)) : 0;
@@ -1277,7 +1314,7 @@ async function acResolve(id, season, ep, deadline) {
     spec = "e|" + e.ref.split("|")[2];
   }
   if (pick) cands = await acCandidates(spec);
-  return await playCands(cands, deadline, "AllCalidad");
+  return await playCands(cands, deadline, "AllCalidad", serieKey(id));
 }
 async function pgResolve(id, season, ep, deadline) {
   const type = season ? "series" : "movie";
@@ -1294,13 +1331,34 @@ async function pgResolve(id, season, ep, deadline) {
   } else spec = "m|" + p[2] + "|" + p[3];
   const cands = await pgCandidates(spec);
   kino.log("respaldo PelisGO: servidores " + cands.length + " " + cands.map((c) => hostOf(c.url)).join(","));
-  return await playCands(cands, deadline, "PelisGO");
+  return await playCands(cands, deadline, "PelisGO", serieKey(id));
 }
 
-export async function resolve(ref) {
+// ===== Precarga del capítulo siguiente =====
+// El capítulo que sigue se resuelve en segundo plano mientras ves el actual. Si el runtime corta
+// esa promesa al terminar resolve, no importa: ORDEN + FUENTE_OK hacen que el siguiente capítulo
+// se resuelva por el mismo camino que ya funcionó, en el primer intento.
+const resCache = {};               // ref -> { t, v } (10 min)
+const CACHE_MS = 10 * 60 * 1000;
+let prefetching = "";              // ref en precarga: evita cadenas y duplicados
+
+async function prefetch(ref) {
+  if (!ref || prefetching) return;
+  const hit = resCache[ref];
+  if (hit && Date.now() - hit.t < CACHE_MS) return;
+  prefetching = ref;
+  try {
+    const v = await resolve(ref);
+    if (v) kino.log("precarga: listo " + ref);
+  } catch (e) {
+    kino.log("precarga: " + ref + " " + String((e && e.message) || e).slice(0, 50));
+  }
+  prefetching = "";
+}
+
+async function resolveInner(ref) {
   await null;
   const t0 = Date.now();
-  ref = await tmToImdb(ref);
   const parts = String(ref || "").split(":");
   const id = parts[0];
   if (!/^tt\d+$/.test(id)) throw kino.error("not_found", "ref " + ref);
@@ -1316,7 +1374,7 @@ export async function resolve(ref) {
     }
     return acP;
   };
-  const main = primary(ref, t0);
+  const main = primary(ref, t0, serieKey(ref));
   main.catch(() => {});
   // El título en español se pide ya, mientras el addon responde: así está listo si hace falta un respaldo.
   backupInfo(id, season ? "series" : "movie").catch(() => {});
@@ -1337,4 +1395,23 @@ export async function resolve(ref) {
     if (v) return v;
     throw e;
   }
+}
+
+export async function resolve(ref) {
+  await null;
+  const key = await tmToImdb(ref);
+  const hit = resCache[key];
+  if (hit && Date.now() - hit.t < CACHE_MS) {
+    kino.log("resolve: ya precargado " + key);
+    const nx = siguienteDe(key);
+    if (nx) prefetch(nx).catch(() => {});
+    return hit.v;
+  }
+  const v = await resolveInner(key);
+  resCache[key] = { t: Date.now(), v };
+  if (v && String(key).split(":").length >= 2) {
+    const nx = siguienteDe(key);
+    if (nx) prefetch(nx).catch(() => {});
+  }
+  return v;
 }
