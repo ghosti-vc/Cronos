@@ -155,7 +155,6 @@ const TM_ROWS = [
   ["documental", "tv", "/discover/tv", { with_genres: "99" }],
 ];
 export async function home() {
-  await null;
   const rows = [];
   let enough;
   const cuatro = new Promise((r) => { enough = r; });
@@ -175,7 +174,7 @@ export async function home() {
         const data = await getJson(CINEMETA + "/catalog/" + row[1] + "/" + row[2] + ".json");
         items = (data.metas || []).map(toItem).filter(Boolean).slice(0, 40);
       } catch (e) {
-        kino.log("home: Cinemeta falló en " + row[0] + " " + String((e && e.message) || e).slice(0, 50));
+        kino.log("home: Cinemeta falló en " + row[0] + " " + String((e && e.message) || e).slice(0, 80));
       }
     }
     if (!items.length) return;
@@ -183,9 +182,8 @@ export async function home() {
     // Con 4 filas ya se puede pintar el inicio.
     if (rows.length >= 4) enough();
   });
-  const todos = Promise.all(jobs.map((j) => j.catch(() => {})));
   // Se entrega con 4 filas o a los 4.5 s, lo que llegue antes.
-  await Promise.race([todos, cuatro, sleepUpTo(4500)]);
+  await Promise.race([Promise.all(jobs.map((j) => j.catch(() => {}))), cuatro, sleepUpTo(4500)]);
   kino.log("home: " + rows.length + " filas");
   if (!rows.length) throw kino.error("unavailable", "sin catálogo", { userMessage: t("No pude cargar el catálogo ahora.", "Could not load the catalog now.") });
   return rows;
@@ -246,9 +244,9 @@ export async function episodes(ref) {
   await null;
   const raw0 = String(ref || "");
   const hit = epCache.get(raw0);
-  if (hit && Date.now() - hit.t < EP_MS) { kino.log("episodios: en caché (" + hit.value.episodes.length + ")"); return hit.value; }
+  if (hit && Date.now() - hit.t < EP_MS) { kino.log("episodios: en caché"); return hit.value; }
 
-  // Película: la referencia no lleva temporada, así que se entrega al instante sin pedir nada.
+  // Película: la referencia no lleva temporada, se entrega al instante sin pedir nada.
   if (raw0.indexOf(":") < 0) {
     const value = { episodes: [{ id: raw0 + "-1-1", ref: raw0, title: t("Película", "Movie"), season: 1, number: 1 }] };
     epCache.set(raw0, { t: Date.now(), value });
@@ -307,6 +305,8 @@ function hostOf(u) {
   return m ? m[1].toLowerCase() : "";
 }
 
+const isHls = (u) => !/\.(mp4|mkv|webm)(\?|$)/i.test(String(u || ""));
+
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 // Cabeceras de navegador para el reproductor: algunos servidores dan 403 si el cliente no se identifica como navegador.
@@ -317,39 +317,27 @@ function browserHeaders(url, own) {
   return Object.assign(h, own || {});
 }
 
-// Mira qué devuelve de verdad un enlace: manifiesto, firma de video o una página HTML caducada.
-// El tipo se decide por el cuerpo y el content-type, nunca por la extensión.
-async function sniff(url, headers, ms) {
+async function openManifest(url, headers, ms) {
   try {
     const r = await kino.fetch(url, { headers, timeoutMs: ms });
     if (!r.ok) return { ok: false, why: "http " + r.status };
-    const hd = r.headers || {};
-    const ct = String((hd.get ? hd.get("content-type") : hd["content-type"]) || "").toLowerCase();
-    const body = String(await r.text()).slice(0, 500);
-    if (/#EXTM3U/.test(body)) return { ok: true, why: "m3u8", mime: "application/vnd.apple.mpegurl" };
-    if (/mpegurl/.test(ct)) return { ok: true, why: "m3u8 por content-type", mime: "application/vnd.apple.mpegurl" };
-    const vm = /video\/(mp4|x-matroska|webm|quicktime)/.exec(ct);
-    if (vm) return { ok: true, why: "video " + vm[1], mime: "video/" + vm[1] };
-    if (/^(ftyp|moov|mdat)|\u001aE\u00df\u00a3|webm|matroska/i.test(body.slice(0, 8)) || /ftyp|moov|matroska/i.test(body.slice(0, 60))) {
-      return { ok: true, why: "firma de video", mime: "video/mp4" };
-    }
-    if (/<html|<!doctype/i.test(body)) return { ok: false, why: "html en vez de video" };
-    return { ok: false, why: "no es video: " + body.replace(/\s+/g, " ").slice(0, 36) };
+    const t = String(await r.text()).slice(0, 400);
+    return /#EXTM3U/.test(t) ? { ok: true, why: "m3u8" } : { ok: false, why: "no es m3u8: " + t.replace(/\s+/g, " ").slice(0, 40) };
   } catch (e) {
     return { ok: false, why: "error " + String((e && e.code) || (e && e.message) || e).slice(0, 30) };
   }
 }
 
-// Abre el enlace con cabeceras de navegador y, si no, con el Referer del addon; guarda las que funcionaron.
+// Abre el manifiesto como lo hará el reproductor (cabeceras de navegador) y, si no, sin ellas; guarda las que funcionaron.
 async function check(c, ms) {
+  if (!isHls(c.url)) { c.sendHeaders = browserHeaders(c.url, c.headers); return { ok: true, why: "mp4" }; }
   const a = browserHeaders(c.url, c.headers);
-  const ra = await sniff(c.url, a, ms);
-  if (ra.ok) { c.sendHeaders = a; c.mime = ra.mime; return { ok: true, why: ra.why }; }
-  // Los hosts que rechazan por origen suelen aceptar al addon que los publicó.
-  if (/^http 40[13]/.test(ra.why)) {
-    const rb = await sniff(c.url, Object.assign({}, a, { Referer: ADDON + "/", Origin: ADDON }), ms);
-    if (rb.ok) { c.sendHeaders = Object.assign({}, a, { Referer: ADDON + "/" }); c.mime = rb.mime; return { ok: true, why: rb.why + " con referer del addon" }; }
-    return { ok: false, why: ra.why + " / con referer del addon: " + rb.why };
+  const ra = await openManifest(c.url, a, ms);
+  if (ra.ok) { c.sendHeaders = a; return { ok: true, why: "m3u8 con cabeceras" }; }
+  if (Object.keys(c.headers || {}).length === 0 && !/^http 40[13]/.test(ra.why)) {
+    const rb = await openManifest(c.url, { Accept: "*/*" }, ms);
+    if (rb.ok) { c.sendHeaders = {}; return { ok: true, why: "m3u8 sin cabeceras" }; }
+    return { ok: false, why: ra.why + " / sin cabeceras: " + rb.why };
   }
   return ra;
 }
@@ -396,31 +384,22 @@ async function primary(ref, t0) {
     data = { streams: [] };
   }
   const seenUrl = {};
-  const seenHost = {};
-  // Se quita el enlace repetido y también el segundo enlace del mismo host (el addon duplica ok.ru, voe, etc.).
   const all = (Array.isArray(data.streams) ? data.streams : [])
-    .filter((s) => {
-      if (!s || typeof s.url !== "string" || s.url.indexOf("https://") !== 0 || seenUrl[s.url]) return false;
-      seenUrl[s.url] = 1;
-      const h = hostOf(s.url);
-      if (seenHost[h]) return false;
-      seenHost[h] = 1;
-      return true;
-    });
+    .filter((s) => s && typeof s.url === "string" && s.url.indexOf("https://") === 0 && !seenUrl[s.url] && (seenUrl[s.url] = 1));
   const fresh = all.filter((s) => !badNow(s.url));
   const list = fresh.length ? fresh : all;
   if (!list.length) {
     throw kino.error("not_found", "sin enlaces", { userMessage: "Este título no tiene enlaces disponibles ahora." });
   }
-  // Todos a la vez, en orden de rapidez: así se descartan los 403 antes de entregarlos al reproductor.
   const cands = list.slice(0, LANZAR).map((s) => ({
     url: s.url,
-    mime: "application/vnd.apple.mpegurl",
+    mime: /\.mp4(\?|$)/i.test(s.url) ? "video/mp4" : "application/vnd.apple.mpegurl",
     label: labelOf(s),
     headers: headersOf(s),
     hints: Object.keys((s && s.behaviorHints) || {}).join(","),
   }));
   cands.sort((a, b) => rank(a.url) - rank(b.url));
+  // Se prueban a la vez: así se descartan los que dan 403 antes de entregarlos al reproductor.
   const ms = Math.max(2500, Math.min(6000, 19000 - (Date.now() - t0)));
   const res = await Promise.all(cands.map((c) => check(c, ms)));
   res.forEach((r, i) => kino.log("resolve: " + hostOf(cands[i].url) + " " + (r.ok ? "OK " : "NO ") + r.why + " cabeceras=" + Object.keys(cands[i].headers).length + (cands[i].hints ? " hints=" + cands[i].hints : "")));
@@ -430,7 +409,7 @@ async function primary(ref, t0) {
     throw kino.error("unavailable", "ningún enlace abre (" + res.map((r) => r.why).join(" | ").slice(0, 120) + ")", { userMessage: "Los enlaces de este título rechazan la conexión. Prueba otro título." });
   }
   const mk = (c) => {
-    const o = { url: c.url, mime: c.mime || "video/mp4", label: c.label };
+    const o = { url: c.url, mime: c.mime, label: c.label };
     if (c.sendHeaders && Object.keys(c.sendHeaders).length) o.headers = c.sendHeaders;
     return o;
   };
@@ -618,24 +597,6 @@ function embedLinks(html, base) {
   return out.slice(0, 4);
 }
 
-// Las páginas "Loading video" (vimeos) son un formulario que se envía solo: aquí se arma su dirección
-// para poder seguirla sin navegador. Devuelve "" si la página no trae formulario.
-function formTarget(html, base) {
-  const f = /<form[^>]*>/i.exec(html);
-  if (!f || !/playback\.submit\(\)/i.test(html)) return "";
-  const act = attr(f[0], "action");
-  const target = act ? absUrl(A(base, act)) : absUrl(base);
-  if (!target) return "";
-  const fields = [];
-  const ire = /<input[^>]*>/gi;
-  let m;
-  while ((m = ire.exec(html))) {
-    const n = attr(m[0], "name");
-    if (n) fields.push(encodeURIComponent(n) + "=" + encodeURIComponent(attr(m[0], "value")));
-  }
-  return target + (target.indexOf("?") >= 0 ? "&" : "?") + fields.join("&");
-}
-
 function redact(s) {
   return String(s || "")
     .replace(/https?:\/\/[^\s"'<>]+/g, (u) => hostOf(u) + pathShape(u))
@@ -696,21 +657,6 @@ async function embedFromHtml(embedUrl, depth, referer) {
   let html = await r.text();
   let u = deepMedia(html);
   if (!u && /(^|\.)ok\.ru$/i.test(hostOf(embedUrl))) { u = okruMedia(html); if (u) log("ok.ru: video encontrado"); }
-  // Envoltura con formulario que se envía solo (vimeos): se sigue con sus propios campos.
-  if (!u && /playback\.submit\(\)/i.test(html)) {
-    const ft = formTarget(html, embedUrl);
-    if (ft) {
-      log("embed[" + d + "] formulario de reproducción: lo sigo");
-      try {
-        const rf = await kino.fetch(ft, { headers: playHeaders(embedUrl) });
-        if (rf.ok) {
-          const h3 = await rf.text();
-          u = deepMedia(h3);
-          if (u) html = h3;
-        }
-      } catch (e) { log("embed[" + d + "] formulario falló: " + String((e && e.message) || e).slice(0, 50)); }
-    }
-  }
   if (d === 0) innerHosts.set(embedUrl, embedLinks(html, embedUrl).map(hostOf));
   // Una página diminuta, sin video ni enlaces, suele ser una pantalla de comprobación del servidor:
   // con la cookie que acaba de dejar, el segundo intento trae la página real. Un solo reintento.
@@ -843,25 +789,11 @@ async function hosterMedia(url, refer) {
     const ref = "https://" + h + "/";
     html = await page(url, { Referer: ref });
     if (/File not found|deleted|no longer available/i.test(html)) return null;
-    // La página del reproductor es un formulario que se envía solo: se sigue antes de rendirse.
-    const ft = formTarget(html, url);
-    if (ft) {
-      try {
-        const rf = await kino.fetch(ft, { headers: playHeaders(url) });
-        if (rf.ok) {
-          const h2 = await rf.text();
-          const u2 = deepMedia(h2);
-          if (u2) return out(u2, ref);
-          html = h2;
-        }
-      } catch (e) { /* se sigue con lo que hay */ }
-    }
     for (const t of packedOf(html)) {
       u = hx(/file\s*:\s*["']([^"']+\.m3u8[^"']*)/i, t) || hx(/(https?:\/\/[^"']+\.m3u8[^"']*)/i, t) || hx(/file\s*:\s*["'](https?:[^"']+)["']/i, t);
       if (u) return out(u, ref);
     }
-    u = deepMedia(html);
-    return u ? out(u, ref) : null;
+    return null;
   }
 
   if (H_TAPE.test(h)) {
@@ -1051,27 +983,24 @@ async function acCandidates(spec) {
   const p = spec.split("|");
   const d = await acJson("/player?post_id=" + enc(p[1]) + "&_any=1");
   const cands = [];
-  const seen = new Set();
   for (const e of (d && d.data && d.data.embeds) || []) {
     const u = A(AC, e && e.url);
     if (!u || !/^https:\/\//i.test(u)) continue;
-    const h = hostOf(u);
-    if (seen.has(h)) continue;
-    seen.add(h);
     const lang = langRank(String(e.lang || ""));
-    cands.push({ url: u, lang, label: "AllCalidad · " + h + " · " + LANG_NAME[lang], referer: AC + "/" });
+    if (cands.some((x) => x.url === u)) continue;
+    cands.push({ url: u, lang, label: "AllCalidad · " + hostOf(u) + " · " + LANG_NAME[lang], referer: AC + "/" });
   }
   log("ac: servidores " + cands.length + " " + cands.map((c) => hostOf(c.url)).join(","));
   return cands;
 }
 
-// voe primero (extractor más rápido), luego streamwish/vidhide y al final los de navegador.
 const HOST_RANK = [
   /voe\.|voev\.|voe-sx/i,
   /vimeos|unlimplay/i,
-  /streamwish|hgcloud|vidhide|hlswish|iplayerhls|hglink/i,
-  /fastream|ok\.ru|goodstream/i,
+  /fastream|ok\.ru/i,
+  /goodstream/i,
   /mp4upload|uqload|supervideo/i,
+  /streamwish|hgcloud|vidhide|dhcplay|hlswish|iplayerhls/i,
   /streamtape|lulu|vidoza|vidmoly/i,
   /paulinito|keki|tnmr|savefiles/i,
   /dood|mxdrop|mixdrop|filemoon|byse|netu|waaw|hqq|mega/i,
@@ -1200,7 +1129,6 @@ async function pgStream(kind, id, referer) {
 }
 function pgLinks(t, ownId) {
   const out = [];
-  const seen = new Set();
   const re = /\{"id":"[a-z0-9]+","name":[^{}]*?"url":"(https?:[^"]+)"[^{}]*?\}/g;
   let m;
   while ((m = re.exec(t))) {
@@ -1210,11 +1138,7 @@ function pgLinks(t, ownId) {
     if (ownId && ep && ep[1] && ep[1] !== ownId) continue;
     const lg = /"languageId":"(\w+)"/.exec(o);
     const lang = lg && PG_LANG[lg[1]] !== undefined ? PG_LANG[lg[1]] : 2;
-    const u = jsonStr(m[1]);
-    const h = hostOf(u);
-    if (seen.has(h)) continue;
-    seen.add(h);
-    out.push({ url: u, lang, label: "PelisGO · " + LANG_NAME[lang], referer: PG + "/" });
+    out.push({ url: jsonStr(m[1]), lang, label: "PelisGO · " + LANG_NAME[lang], referer: PG + "/" });
   }
   return out;
 }
@@ -1343,16 +1267,13 @@ async function findPick(info, search, kind, tag) {
   }
   return null;
 }
-// Prueba los servidores de un respaldo: TODOS a la vez, en orden de rapidez; gana el primero que abre.
+// Prueba los servidores de un respaldo: todos a la vez, en orden de rapidez; gana el primero que abre.
 async function playCands(cands, deadline, tag) {
   const left = () => deadline - Date.now();
   const bad = /dood|pinup|agl00\d\.com|playmogo|mixdrop|susanexpect|nupload|netu|waaw|hqq/i;
   cands = cands.filter((c) => !c.cap);
   const usable = cands.filter((c) => !bad.test(hostOf(c.url)));
   if (usable.length) cands = usable;
-  // Sin hosts repetidos: el addon y el sitio duplican ok.ru, voe y compañía.
-  const seen = new Set();
-  cands = cands.filter((c) => { const h = hostOf(c.url); if (seen.has(h)) return false; seen.add(h); return true; });
   cands.sort((a, b) => ((a.lang || 0) * 10 + rank(a.url)) - ((b.lang || 0) * 10 + rank(b.url)));
   const media = async (c) => {
     let v = null;
@@ -1435,7 +1356,7 @@ export async function resolve(ref) {
   main.catch(() => {});
   // El título en español se pide ya, mientras el addon responde: así está listo si hace falta un respaldo.
   backupInfo(id, season ? "series" : "movie").catch(() => {});
-  // Prioridad: el addon. Si tarda más de 3,5 s, los respaldos arrancan en paralelo.
+  // Prioridad: el addon. Si tarda más de 3,5 s, los respaldos (AllCalidad y PelisGO) arrancan en paralelo.
   let settled = false;
   main.then(() => { settled = true; }, () => { settled = true; });
   if (typeof kino.sleep === "function") {
