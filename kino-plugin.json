@@ -1,13 +1,16 @@
 {
   "id": "cronos",
   "name": "Cronos",
-  "version": "0.1.31",
+  "version": "0.1.30",
   "apiVersion": 9,
   "entry": "plugin.js",
   "icon": "",
   "author": "Ghosti-vc",
   "description": "Películas y series con enlaces en español, sin cuenta.",
-  "categories": ["movies", "series"],
+  "categories": [
+    "movies",
+    "series"
+  ],
   "hosts": [
     "v3-cinemeta.strem.io",
     "cinemeta-catalogs.strem.io",
@@ -27,6 +30,11 @@
     "image.tmdb.org"
   ],
   "streamHosts": "any",
-  "capabilities": ["search", "home", "episodes", "resolve"],
+  "capabilities": [
+    "search",
+    "home",
+    "episodes",
+    "resolve"
+  ],
   "fetchHosts": "any"
-} 
+}
